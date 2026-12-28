@@ -19,6 +19,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from './lib/args.mjs';
+import { readJson, writeJson } from './lib/files.mjs';
+import { SIGN_IN, SIGN_IN_GUIDE, driveSignIn, fail, pass, rememberAccess, sheetsAccess, signInExpired } from './lib/google.mjs';
 import { runGws } from './lib/gws.mjs';
 
 // Bump when the plugin gains a requirement, so machines set up earlier run the full check again.
@@ -26,13 +29,8 @@ const SETUP_VERSION = 2; // 2: the MP4 encoder
 const MIN_NODE = 18;
 const TESTED_GWS = '0.22.5';
 const SCRIPTS = path.dirname(fileURLToPath(import.meta.url)).replace(/\\/g, '/');
-const SIGN_IN_GUIDE = `${path.posix.dirname(SCRIPTS)}/skills/task-setup/google-sign-in.md`;
-const SIGN_IN = 'Sign the user in as the "Google sign-in" section of the work-from-everywhere skill describes (it works from a phone too)';
 
-const pass = (id, detail) => ({ id, ok: true, detail });
-const fail = (id, detail, who, fix) => ({ id, ok: false, detail, who, fix });
 const skip = (id, detail) => ({ id, ok: false, skipped: true, detail });
-const params = (p) => ['--params', JSON.stringify(p)];
 
 // ---------- tools ----------
 
@@ -85,20 +83,6 @@ function older(a, b) {
 
 // ---------- Google ----------
 
-function signInExpired() {
-  return fail('google-sign-in', 'The Google sign-in has expired or is missing', 'user',
-    `${SIGN_IN}. Many company accounts must sign in again every 16 hours. Details: step 2 of ${SIGN_IN_GUIDE}`);
-}
-
-// A cheap authenticated call. gws exits 2 when the sign-in is missing, expired or revoked.
-function driveSignIn() {
-  const r = runGws(['drive', 'about', 'get', ...params({ fields: 'user(emailAddress)' })]);
-  if (r.missing) return { missing: true };
-  if (r.status === 0) return pass('google-sign-in', r.json?.user?.emailAddress || 'signed in');
-  if (r.status === 2) return signInExpired();
-  return apiProblem(r, 'Google Drive API');
-}
-
 // Explains a failed sign-in: no OAuth client at all, never signed in, or expired. `gws auth status`
 // is slow (it lists the project's APIs), so it only runs when something is already wrong.
 function explainSignIn() {
@@ -111,29 +95,6 @@ function explainSignIn() {
     return fail('google-sign-in', 'Not signed in to Google yet', 'user', `${SIGN_IN}. Details: step 2 of ${SIGN_IN_GUIDE}`);
   }
   return signInExpired();
-}
-
-// Reading a spreadsheet that doesn't exist answers 404 only when the sign-in has the Sheets scope
-// and the Sheets API is enabled for the gws project.
-function sheetsAccess() {
-  const r = runGws(['sheets', 'spreadsheets', 'get', ...params({ spreadsheetId: 'work-from-everywhere-setup-check', fields: 'spreadsheetId' })]);
-  if (r.status === 0 || r.json?.error?.code === 404) return pass('google-sheets', 'Sheets API reachable');
-  if (r.status === 2) return signInExpired();
-  return apiProblem(r, 'Google Sheets API');
-}
-
-function apiProblem(r, api) {
-  const error = r.json?.error || {};
-  const message = error.message || r.stderr || r.text || `exit code ${r.status}`;
-  if (error.code === 403 && /scope/i.test(message)) {
-    return fail('google-scopes', `The sign-in doesn't allow the ${api}: ${message}`, 'user',
-      `${SIGN_IN}, and ask the user to allow Drive and Sheets access on the consent screen.`);
-  }
-  if (error.code === 403 && /has not been used|is disabled|SERVICE_DISABLED|accessNotConfigured/i.test(message)) {
-    return fail('google-apis', `The ${api} isn't enabled for the gws Google Cloud project`, 'user',
-      `Enable the ${api} in that project (the link in this error opens it), wait a minute, then check again: ${message}`);
-  }
-  return fail('google-connection', `Couldn't reach Google: ${message}`, 'user', 'Check the internet connection, then check again.');
 }
 
 function checkGoogle(gwsReady) {
@@ -242,7 +203,10 @@ function preflight(ctx) {
     fs.rmSync(setupFile(ctx.data), { force: true });
     return { ok: false, mode: 'setup-needed', message: 'gws is no longer installed. Run the task-setup skill.' };
   }
-  if (signIn.ok) return { ok: true, mode: 'sign-in', account: signIn.detail };
+  if (signIn.ok) {
+    rememberAccess(ctx.data);
+    return { ok: true, mode: 'sign-in', account: signIn.detail };
+  }
   return { ok: false, mode: 'sign-in', checks: [signIn] };
 }
 
@@ -252,6 +216,7 @@ async function check(ctx) {
   checks.push(...(await checkBrowsers(ctx.data)));
   const ok = checks.every((c) => c.ok);
   if (ok) {
+    rememberAccess(ctx.data);
     const detail = (id) => checks.find((c) => c.id === id)?.detail;
     writeJson(setupFile(ctx.data), {
       setupVersion: SETUP_VERSION,
@@ -272,36 +237,11 @@ async function check(ctx) {
 
 const firstLine = (e) => String(e?.message || e).split('\n').find((l) => l.trim()) || 'failed';
 
-function readJson(file) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-function writeJson(file, value) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(value, null, 2));
-}
-
-function parseArgs(argv) {
-  const [command, ...rest] = argv;
-  const opts = {};
-  for (let i = 0; i < rest.length; i++) {
-    if (!rest[i].startsWith('--')) throw new Error(`Unexpected argument: ${rest[i]}`);
-    const next = rest[i + 1];
-    if (next === undefined || next.startsWith('--')) opts[rest[i].slice(2)] = true;
-    else opts[rest[i].slice(2)] = rest[++i];
-  }
-  return { command, opts };
-}
-
 const commands = { preflight, check };
 try {
   const { command, opts } = parseArgs(process.argv.slice(2));
   if (!commands[command]) throw new Error(`Unknown command "${command}". Use one of: ${Object.keys(commands).join(', ')}`);
-  const data = typeof opts.data === 'string' ? opts.data : process.env.CLAUDE_PLUGIN_DATA;
+  const data = opts.data || process.env.CLAUDE_PLUGIN_DATA;
   if (!data) throw new Error('Pass --data with the plugin data folder');
   console.log(JSON.stringify(await commands[command]({ data }, opts), null, 2));
 } catch (error) {

@@ -43,7 +43,7 @@ Take the failed checks in the order listed. For each one:
 | `git-bash` | Windows only. The shell the plugin's commands run in | The user installs Git for Windows from https://git-scm.com/download/win, then restarts Claude |
 | `gws` | The Google Workspace CLI | With the user's OK: `npm install -g @googleworkspace/cli` |
 | `google-oauth-client`, `google-sign-in`, `google-scopes`, `google-apis`, `google-sheets` | Access to the user's Google Drive and Sheets | Read `${CLAUDE_SKILL_DIR}/google-sign-in.md` and walk the user through the step the `fix` names |
-| `google-connection` | Google couldn't be reached | Ask the user to check their internet connection |
+| `google-connection` | Google couldn't be reached | Ask the user to check their internet connection. Signing in again doesn't help |
 | `playwright` | The browser automation library for screenshots | The `fix` command, with the user's OK (about 13 MB) |
 | `chromium`, `webkit`, `video` | The browsers and the video encoder Playwright drives | The `fix` command, with the user's OK (a few hundred MB). On Linux, a missing-dependencies fix is a `sudo` command the user runs |
 | `mp4` | An ffmpeg build that turns the WebM videos Playwright records into MP4, which iPhones play | The `fix` command, with the user's OK (about 80 MB) |
@@ -54,7 +54,7 @@ When every check passes, the output shows `setupSaved: true`: the machine is rec
 
 ## 3. Project config
 
-Create or update `.claude/work-from-everywhere.json` in the session's working directory. In a desktop-app worktree session that's the worktree's copy, because the app doesn't let a worktree session write the main checkout's `.claude/` folder. It's then committed with the task's pull request, and every checkout has it once that's merged.
+Create or update `.claude/work-from-everywhere.json` in the session's working directory. In a desktop-app worktree session that's the worktree's copy, because the app doesn't let a worktree session write the main checkout's `.claude/` folder. It's then committed with the task's pull request, and every checkout has it once that's merged. The branch step doesn't count this file as one of the user's uncommitted changes.
 
 ```json
 {
@@ -67,7 +67,7 @@ Create or update `.claude/work-from-everywhere.json` in the session's working di
 ```
 
 - `module` (required) names the task's Drive folder and sheet tab. Suggest one from the repository or folder name, and confirm it with the user.
-- `baseUrl` and `startCommand` say where the app runs and how to start it, for UI screenshots. Suggest values from package.json scripts, the framework config or `.claude/launch.json`. Leave them out for a project without a UI.
+- `baseUrl` and `startCommand` say where the app runs and how to start it, for UI screenshots. Include the path when the app runs under one, such as `http://localhost:3000/app`. Suggest values from package.json scripts, the framework config or `.claude/launch.json`. Leave them out for a project without a UI.
 - `pullRequests` (optional, default `true`): each task gets its own git branch, and delivering it opens a GitHub pull request, ready for review. Set it to `false` for a project that isn't on GitHub or where tasks shouldn't open pull requests. Opening pull requests needs the GitHub CLI signed in (`gh auth status`); if it isn't, tell the user to install it from https://cli.github.com and run `gh auth login`.
 - `login` (optional) holds steps that sign in to the app before screenshots, in the step format of the `task-proof` skill. Use only test accounts from the project's own seed or fixture files, and write secrets as `${ENV_VAR}` references, which are read from the environment, rather than putting them in the file.
 

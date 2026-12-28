@@ -6,7 +6,8 @@ import { spawnSync } from 'node:child_process';
 function run(cmd, args, cwd, input) {
   const r = spawnSync(cmd, args, { cwd, input, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   if (r.error) return { missing: r.error.code === 'ENOENT', status: -1, out: '', err: r.error.message };
-  return { status: r.status, out: (r.stdout || '').trim(), err: (r.stderr || '').trim() };
+  // Only the end is trimmed: `git status --porcelain` lines can start with a space.
+  return { status: r.status, out: (r.stdout || '').trimEnd(), err: (r.stderr || '').trim() };
 }
 
 export function git(cwd, ...args) {
@@ -48,7 +49,28 @@ export function changes(cwd) {
   return out ? out.split('\n') : [];
 }
 
+// New files, staged or not, that look like they hold passwords or keys, from `changes()`. Files the
+// repository already tracks, and samples such as .env.example, aren't included.
+const SECRET_FILE = /^(\.env(\..+)?|.+\.(pem|key|p12|pfx|jks|keystore)|id_(rsa|dsa|ecdsa|ed25519)|(client_secret|credentials|service[-_]?account).*\.json)$/i;
+const SAMPLE_FILE = /[.-](example|sample|template|dist|defaults?)(\.\w+)?$/i;
+export const secretFiles = (lines) => lines
+  .filter((line) => /^(\?\?|A.) /.test(line))
+  .map((line) => line.slice(3).replace(/^"|"$/g, ''))
+  .filter((file) => SECRET_FILE.test(file.split('/').pop()) && !SAMPLE_FILE.test(file));
+
 export const currentBranch = (cwd) => tryGit(cwd, 'symbolic-ref', '--quiet', '--short', 'HEAD');
+
+export const hasOrigin = (cwd) => tryGit(cwd, 'remote', 'get-url', 'origin') !== null;
+
+// Refreshes the local copy of a branch on "origin". Offline, the copy stays as it is.
+export const fetchBranch = (cwd, name) => tryGit(cwd, 'fetch', '--quiet', 'origin', name) !== null;
+
+// The commits on HEAD that `base` doesn't have, newest first. "origin"'s copy of the base counts,
+// because that's what the pull request is compared with; a local base can be behind or ahead of it.
+export function commitsBeyond(cwd, base) {
+  const log = tryGit(cwd, 'log', '--format=%h %s', `origin/${base}..HEAD`) ?? tryGit(cwd, 'log', '--format=%h %s', `${base}..HEAD`);
+  return log ? log.split('\n') : [];
+}
 
 export const branchExists = (cwd, name) => tryGit(cwd, 'rev-parse', '--verify', '--quiet', `refs/heads/${name}`) !== null;
 
@@ -64,12 +86,13 @@ export function remoteDefaultBranch(cwd) {
 // branch. A desktop-app worktree starts on a local-only branch such as claude/<name>, which GitHub
 // can't use as a base. Without an "origin" remote, `name` is kept.
 export function prBase(cwd, name) {
-  if (!tryGit(cwd, 'remote', 'get-url', 'origin')) return name;
-  if (tryGit(cwd, 'ls-remote', '--exit-code', '--heads', 'origin', `refs/heads/${name}`) !== null) return name;
+  if (!hasOrigin(cwd)) return name;
+  if (name && tryGit(cwd, 'ls-remote', '--exit-code', '--heads', 'origin', `refs/heads/${name}`) !== null) return name;
   return remoteDefaultBranch(cwd) || name;
 }
 
 export function slug(text, max = 40) {
-  return String(text).toLowerCase().normalize('NFKD').replace(/[^\w\s-]/g, '').replace(/[\s_-]+/g, '-')
+  return String(text).toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').normalize('NFC')
+    .replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, '').replace(/[\s_-]+/g, '-')
     .replace(/^-|-$/g, '').slice(0, max).replace(/-$/, '') || 'task';
 }
