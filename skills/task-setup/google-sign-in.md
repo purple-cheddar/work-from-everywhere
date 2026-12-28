@@ -47,14 +47,15 @@ Claude does this, and it works from a phone, so the user doesn't need a terminal
 2. The user opens the link, picks the Google account and approves the access.
    - On this computer, the sign-in finishes by itself.
    - On a phone, Google sends the browser back to `http://localhost:<port>`, which is this computer, so the page fails to load. The user copies that page's address and pastes it to Claude.
-3. `node "${CLAUDE_PLUGIN_ROOT}/scripts/signin.mjs" finish --data "${CLAUDE_PLUGIN_DATA}" --url '<pasted address>'` hands the code to the waiting `gws`, which saves the sign-in. Leave out `--url` when the user approved on this computer.
+3. `node "${CLAUDE_PLUGIN_ROOT}/scripts/signin.mjs" finish --data "${CLAUDE_PLUGIN_DATA}" --url '<pasted address>'` hands the code to the waiting `gws`, which saves the sign-in. Leave out `--url` when the user approved on this computer or signed in from a terminal.
 
 Notes:
 
 - If Google says "Google hasn't verified this app", tap **Advanced**, then **Go to (app name)**. This is expected for a team's own OAuth client.
-- The sign-in asks for Drive and Sheets only. To use the plugin's other gws skills too, add `--services 'drive,sheets,gmail,calendar'` (with the services needed) to `start`. Avoid asking for every scope with an unverified app, because Google blocks apps that ask for too many.
+- The first sign-in asks for Drive and Sheets only, and later ones ask for whatever the last one allowed. To use the plugin's other gws skills too, add `--services 'drive,sheets,gmail,calendar'` (with every service needed) to `start` once. Avoid asking for every scope with an unverified app, because Google blocks apps that ask for too many.
 - **Many company accounts must sign in again every 16 hours.** Claude starts a new sign-in whenever the plugin reports that it expired.
-- The user can still sign in from a terminal on this computer: `gws auth login -s drive,sheets`.
+- The user can still sign in from a terminal on this computer: `gws auth login -s drive,sheets`. `finish` notices it, even while a sign-in link is waiting.
+- gws keeps using the access it had before a new sign-in for up to an hour ([issue 984](https://github.com/googleworkspace/cli/issues/984)). `finish` clears that by deleting `token_cache.json` from gws's folder; gws makes a new one by itself.
 
 ## Troubleshooting
 
@@ -64,4 +65,6 @@ Notes:
 | `redirect_uri_mismatch` | The OAuth client isn't a **Desktop app**. Create a new one of that type and replace `client_secret.json` |
 | "API has not been used in project … or it is disabled" | Enable the Google Drive API and Google Sheets API in the project from `gws auth status` (`project_id`). Wait a minute, then try again |
 | "Could not decrypt" in `gws auth status` | The credentials came from another machine or the keyring changed. Run `gws auth login -s drive,sheets` again |
+| Signed in, but Drive or Sheets isn't allowed (`"code": "access"`) | A box was left unticked on Google's page. Sign in again and tick them all |
+| "Couldn't reach Google" (`"code": "offline"`) | There's no internet, or a proxy or firewall blocks Google. Signing in again doesn't help |
 | Too many scopes, or the consent screen fails | Sign in with `-s drive,sheets` instead of `--full` |

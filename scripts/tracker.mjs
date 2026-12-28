@@ -8,23 +8,32 @@
 //   start  --module M --title T --description D --context C [--status "To Do"]
 //                                           Add a task row (status defaults to In Progress)
 //   status --status S [--remark R]          Change the status; the remark is appended with a timestamp
-//   branch [--repo DIR] [--allow-dirty]     Switch the project's git repository to a new task branch
-//   pr     [--repo DIR] [--message M] [--summary S]
+//   branch [--repo DIR] [--title T] [--allow-dirty] [--include-commits | --from-base] [--stack]
+//                                           Switch the project's git repository to a new task branch
+//   pr     [--repo DIR] [--message M] [--summary S] [--allow-secrets]
 //                                           Commit the task's changes, push the branch, open a GitHub
 //                                           pull request and put its link in the sheet
 //   done   --proof-dir DIR [--remark R] [--title T] [--replace]
 //                                           Upload proof, share the folder, mark the task Complete,
 //                                           and add the proof link to the task's pull request
 //   show                                    List the tasks this session has touched
+//   cleanup [--days 30] [--delete]          List the local proof of tasks delivered more than --days
+//                                           ago, which is also in Google Drive; --delete removes it
 //
-// status, branch, pr and done act on this session's open task unless --module and --task are given.
+// status, branch, pr and done act on this session's open task unless --module and --task are given,
+// which also works for a task another session started.
 // Every command prints one JSON object and exits 0 on success, 1 on failure. When the Google
-// sign-in has expired, the JSON also has "code": "auth".
+// sign-in has expired, the JSON also has "code": "auth"; when Google can't be reached, "offline".
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGws } from './lib/gws.mjs';
-import { branchExists, changes, currentBranch, gh, ghProblem, git, prBase, repoRoot, slug, tryGit } from './lib/git.mjs';
+import { parseArgs } from './lib/args.mjs';
+import { modifiedAt, readJson, sleepSync, withLock, writeJson } from './lib/files.mjs';
+import { offline, runGws } from './lib/gws.mjs';
+import {
+  branchExists, changes, commitsBeyond, currentBranch, fetchBranch, gh, ghProblem, git, hasOrigin, prBase, repoRoot, secretFiles, slug, tryGit,
+} from './lib/git.mjs';
+import { allTasks, currentTasks, findTask, rememberTask } from './lib/tasks.mjs';
 
 const FOLDER_NAME = 'Agent Tasks';
 const SPREADSHEET_NAME = 'Ai Tasks';
@@ -33,6 +42,7 @@ const SHEET_MIME = 'application/vnd.google-apps.spreadsheet';
 const STATUSES = ['To Do', 'In Progress', 'Pending', 'Complete', 'Blocked'];
 const SIGN_IN_AGAIN = 'The Google sign-in has expired or is missing (many company accounts must sign in again every 16 hours). '
   + 'Sign the user in again as the "Google sign-in" section of the work-from-everywhere skill describes, then run this command again.';
+const CONFIG_FILE = '.claude/work-from-everywhere.json';
 // The pull request's proof line until the task is delivered.
 const PROOF_PENDING = '**Proof:** added when the task is delivered.';
 
@@ -65,20 +75,25 @@ const STATUS_COLORS = {
 
 const gws = (...args) => gwsIn(undefined, ...args);
 
+// Google errors that go away by themselves: rate limits and server errors.
+const temporary = (error) => error?.code === 429 || error?.code >= 500 || /rateLimit/i.test(error?.reason || '');
+// Calls that can safely run again: reads, and sharing, which has the same result twice.
+const repeatable = (args) => args.includes('get') || args.includes('list') || args[1] === 'permissions';
+
 // gws only uploads files inside its working directory, so uploads run from the file's folder.
 function gwsIn(cwd, ...args) {
-  const r = runGws(args, { cwd });
+  let r = runGws(args, { cwd });
+  for (const wait of [1000, 3000]) {
+    if (!repeatable(args) || !temporary(r.json?.error)) break;
+    sleepSync(wait);
+    r = runGws(args, { cwd });
+  }
   if (r.missing) throw new Error('gws is not installed. Run the task-setup skill.');
-  if (r.status === 2) {
-    const error = new Error(SIGN_IN_AGAIN);
-    error.code = 'auth';
-    throw error;
-  }
-  if (r.status !== 0 || r.json?.error) {
-    const detail = r.json?.error?.message || r.stderr || r.text || `exit code ${r.status}`;
-    throw new Error(`gws ${args.slice(0, 3).join(' ')} failed: ${detail}`);
-  }
-  return r.json ?? { raw: r.text };
+  if (r.status === 0 && !r.json?.error) return r.json ?? { raw: r.text };
+  const detail = r.json?.error?.message || r.stderr || r.text || `exit code ${r.status}`;
+  if (offline(r)) throw Object.assign(new Error(`Google couldn't be reached. Check the internet connection, then run this command again: ${detail}`), { code: 'offline' });
+  if (r.status === 2) throw Object.assign(new Error(SIGN_IN_AGAIN), { code: 'auth' });
+  throw Object.assign(new Error(`gws ${args.slice(0, 3).join(' ')} failed: ${detail}`), { google: r.json?.error });
 }
 
 const params = (p) => ['--params', JSON.stringify(p)];
@@ -107,12 +122,15 @@ function createFolder(name, parentId) {
 
 const ensureFolder = (name, parentId) => findFolder(name, parentId) || createFolder(name, parentId);
 
+// Only "not found" means a file is gone. Any other error stops the command, because taking it for a
+// missing file would create a second Agent Tasks folder.
 function exists(fileId) {
   if (!fileId) return false;
   try {
     return !gws('drive', 'files', 'get', ...params({ fileId, fields: 'id,trashed' })).trashed;
-  } catch {
-    return false;
+  } catch (error) {
+    if (error.google?.code === 404) return false;
+    throw error;
   }
 }
 
@@ -177,6 +195,8 @@ function share(fileId) {
     grant({ type: 'anyone' });
     return { scope: 'anyone' };
   } catch (error) {
+    // Google refuses a public link with a 400 or 403. Anything else isn't the admin's doing.
+    if (![400, 403].includes(error.google?.code) || temporary(error.google)) throw error;
     const { user } = gws('drive', 'about', 'get', ...params({ fields: 'user(emailAddress)' }));
     const domain = user.emailAddress.split('@')[1];
     if (!domain || /^(gmail|googlemail)\.com$/i.test(domain)) throw error;
@@ -339,29 +359,27 @@ function withRemark(spreadsheetId, tab, row, status, remark) {
 
 // ---------- session state ----------
 
-const sessionFile = (ctx) => path.join(ctx.data, 'sessions', `${ctx.session.replace(/[^\w-]/g, '') || 'no-session'}.json`);
+const remember = (ctx, task) => rememberTask(ctx.data, ctx.session, task);
 
-function remember(ctx, task) {
-  const file = sessionFile(ctx);
-  const state = readJson(file, { tasks: [] });
-  const i = state.tasks.findIndex((t) => t.module === task.module && t.taskNo === task.taskNo);
-  const merged = { ...state.tasks[i], ...task, updatedAt: new Date().toISOString() };
-  if (i >= 0) state.tasks[i] = merged;
-  else state.tasks.push(merged);
-  writeJson(file, state);
-}
-
+// The task to act on: the one named with --module and --task, whichever session started it, or this
+// session's open task. A task another session has taken over is only used when it's named.
 function currentTask(ctx, opts) {
-  const { tasks } = readJson(sessionFile(ctx), { tasks: [] });
+  const titled = (task) => (opts.title ? { ...task, title: opts.title } : task);
   if (opts.module && opts.task) {
-    const taskNo = Number(opts.task);
-    return tasks.find((t) => t.module === opts.module && t.taskNo === taskNo) || { module: opts.module, taskNo };
+    const task = { module: opts.module, taskNo: Number(opts.task) };
+    if (!Number.isInteger(task.taskNo)) throw new Error('--task needs the task number');
+    return titled(findTask(ctx.data, task) || task);
   }
-  const open = tasks.filter((t) => t.status !== 'Complete').sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const open = currentTasks(ctx.data, ctx.session)
+    .filter((t) => t.mine && t.status !== 'Complete')
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const task = open.find((t) => t.status === 'In Progress') || open[0];
   if (!task) throw new Error('This session has no open task. Pass --module and --task.');
-  return task;
+  return titled(task);
 }
+
+// Sessions on this computer take turns here, so two tasks started at once get their own numbers.
+const inTurn = (ctx, work) => withLock(path.join(ctx.data, 'tracker.lock'), work);
 
 // ---------- commands ----------
 
@@ -372,8 +390,11 @@ function check() {
 
 function ensure(ctx, opts) {
   required(opts, 'module');
-  const ws = workspace(ctx);
-  ensureTab(ws.spreadsheetId, opts.module);
+  const ws = inTurn(ctx, () => {
+    const found = workspace(ctx);
+    ensureTab(found.spreadsheetId, opts.module);
+    return found;
+  });
   return { ok: true, module: opts.module, folderUrl: folderUrl(ws.folderId), spreadsheetUrl: sheetUrl(ws.spreadsheetId) };
 }
 
@@ -381,6 +402,10 @@ function start(ctx, opts) {
   required(opts, 'module', 'title', 'description', 'context');
   const status = opts.status || 'In Progress';
   if (!['To Do', 'In Progress'].includes(status)) throw new Error('A new task starts as "To Do" or "In Progress"');
+  return inTurn(ctx, () => addTask(ctx, opts, status));
+}
+
+function addTask(ctx, opts, status) {
   const ws = workspace(ctx);
   ensureTab(ws.spreadsheetId, opts.module);
   const taskNo = Math.max(0, ...taskNumbers(ws.spreadsheetId, opts.module).filter(Number.isFinite)) + 1;
@@ -408,10 +433,18 @@ function status(ctx, opts) {
   const task = currentTask(ctx, opts);
   const { ws, row } = openRow(ctx, task);
   const cells = { Status: opts.status };
-  if (typeof opts.remark === 'string' && opts.remark) cells.Remark = withRemark(ws.spreadsheetId, task.module, row, opts.status, opts.remark);
+  if (opts.remark) cells.Remark = withRemark(ws.spreadsheetId, task.module, row, opts.status, opts.remark);
   writeCells(ws.spreadsheetId, task.module, row, cells);
   remember(ctx, { ...task, status: opts.status });
-  return { ok: true, taskNo: task.taskNo, module: task.module, status: opts.status, spreadsheetUrl: sheetUrl(ws.spreadsheetId) };
+  return {
+    ok: true,
+    taskNo: task.taskNo,
+    module: task.module,
+    status: opts.status,
+    // A queued task gets its branch when its turn comes, not when it's logged.
+    ...(opts.status === 'In Progress' && !task.branch && { note: 'This task has no branch yet. If the project uses pull requests, run the branch command before changing any files, unless the user chose to work without a branch.' }),
+    spreadsheetUrl: sheetUrl(ws.spreadsheetId),
+  };
 }
 
 function done(ctx, opts) {
@@ -419,8 +452,8 @@ function done(ctx, opts) {
   const dir = path.resolve(opts['proof-dir']);
   if (!fs.existsSync(dir)) throw new Error(`Proof folder not found: ${dir}`);
   const task = currentTask(ctx, opts);
-  const title = (typeof opts.title === 'string' && opts.title) || task.title;
-  if (!title) throw new Error('Pass --title; it names the Drive folder');
+  const { title } = task;
+  if (!title) throw new Error('Pass --title with the task\'s title; it names the Drive folder');
   const { ws, row } = openRow(ctx, task);
 
   const moduleFolder = ensureFolder(task.module, ws.folderId);
@@ -430,7 +463,7 @@ function done(ctx, opts) {
   if (!files.length) throw new Error(`No proof files to upload in ${dir}`);
   const sharing = share(taskFolder);
 
-  let remark = (typeof opts.remark === 'string' && opts.remark) || 'Delivered';
+  let remark = opts.remark || 'Delivered';
   if (sharing.scope === 'domain') remark += ` (Public links are blocked for this account, so the proof is shared with ${sharing.domain} only.)`;
   const proofLink = folderUrl(taskFolder);
   writeCells(ws.spreadsheetId, task.module, row, {
@@ -439,7 +472,7 @@ function done(ctx, opts) {
     'Proof Link': proofLink,
     Remark: withRemark(ws.spreadsheetId, task.module, row, 'Complete', remark),
   });
-  remember(ctx, { ...task, title, status: 'Complete', proofLink });
+  remember(ctx, { ...task, status: 'Complete', proofLink });
   const prNote = task.prUrl ? addProofToPr(task.prUrl, proofLink) : undefined;
   return {
     ok: true,
@@ -458,19 +491,28 @@ function done(ctx, opts) {
 
 // ---------- git ----------
 
-const repoOf = (opts) => repoRoot(typeof opts.repo === 'string' ? opts.repo : process.cwd());
-const branchName = (task) => `task/${slug(task.module, 20)}-${String(task.taskNo).padStart(3, '0')}-${slug(task.title || 'task')}`;
+const repoOf = (opts) => repoRoot(opts.repo || process.cwd());
+const branchName = (task) => `task/${slug(task.module, 20)}-${String(task.taskNo).padStart(3, '0')}-${slug(task.title)}`;
+const TASK_BRANCH = /^task\/.+-\d{3,}-/;
 
 function branch(ctx, opts) {
   const task = currentTask(ctx, opts);
   const root = repoOf(opts);
   if (!root) return { ok: true, skipped: 'The project is not a git repository, so the task gets no branch or pull request' };
+  if (!task.branch && !task.title) {
+    throw new Error(`This computer has no record of ${task.module} #${task.taskNo}. Add --title with the task's title, which names its branch`);
+  }
   const current = currentBranch(root);
   const name = task.branch || branchName(task);
-  if (current === name) return { ok: true, branch: name, base: task.base, switched: false };
+  if (current === name) {
+    const base = task.base || prBase(root, null);
+    if (!task.branch) remember(ctx, { ...task, branch: name, base });
+    return { ok: true, branch: name, base, switched: false };
+  }
   if (!current) return { ok: true, skipped: 'The repository is not on a branch (detached HEAD), so the task gets no branch or pull request' };
-  const dirty = changes(root);
-  if (dirty.length && opts['allow-dirty'] !== true) {
+  // The plugin's own config file, which the first task in a project adds, isn't the user's work.
+  const dirty = changes(root).filter((line) => line.slice(3) !== CONFIG_FILE);
+  if (dirty.length && !opts['allow-dirty']) {
     return {
       ok: false,
       code: 'dirty',
@@ -478,33 +520,82 @@ function branch(ctx, opts) {
       files: dirty.slice(0, 20),
     };
   }
-  git(root, 'switch', '--quiet', ...(branchExists(root, name) ? [name] : ['-c', name]));
-  const base = task.base || prBase(root, current);
-  remember(ctx, { ...task, branch: name, base });
-  return { ok: true, branch: name, base, switched: true, carried: dirty.length };
+  if (branchExists(root, name)) {
+    git(root, 'switch', '--quiet', name);
+    const base = task.base || prBase(root, null);
+    remember(ctx, { ...task, branch: name, base });
+    return { ok: true, branch: name, base, switched: true, carried: dirty.length };
+  }
+
+  const start = startingPoint(ctx, opts, root, current);
+  if (start.ok === false) return start;
+  git(root, 'switch', '--quiet', '--no-track', '-c', name, ...(start.from ? [start.from] : []));
+  remember(ctx, { ...task, branch: name, base: start.base });
+  return { ok: true, branch: name, base: start.base, switched: true, carried: dirty.length, ...(start.note && { note: start.note }) };
+}
+
+// Where a new task branch starts, and the branch its pull request merges into. `from` is empty when
+// it starts from the current commit.
+function startingPoint(ctx, opts, root, current) {
+  const online = hasOrigin(root);
+  const previous = allTasks(ctx.data).findLast((t) => t.branch === current) || (TASK_BRANCH.test(current) ? {} : null);
+  if (previous && !opts.stack) {
+    // Still on an earlier task's branch. Each task's pull request goes to the project's own branch,
+    // because one that targets a merged task branch never reaches it.
+    const base = online ? prBase(root, previous.base) : previous.base;
+    if (base && base !== current) {
+      if (online) fetchBranch(root, base);
+      const from = [`origin/${base}`, base].find((ref) => tryGit(root, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`) !== null);
+      if (from) return { base, from, note: `Started from ${from}, not from ${current}, which belongs to another task. That task's work is only here once its pull request is merged.` };
+    }
+  }
+
+  const base = prBase(root, current);
+  if (!online || opts.stack) return { base };
+  fetchBranch(root, base);
+  const commits = commitsBeyond(root, base);
+  if (!commits.length || opts['include-commits']) return { base };
+  if (opts['from-base']) return { base, from: `origin/${base}` };
+  return {
+    ok: false,
+    code: 'unpushed',
+    error: `${current} has ${commits.length} commit(s) that ${base} on GitHub doesn't have. A task branch would carry them into the task's pull request.`,
+    base,
+    commits: commits.slice(0, 20),
+  };
 }
 
 function pr(ctx, opts) {
   const task = currentTask(ctx, opts);
-  if (!task.branch) return { ok: true, skipped: 'This task has no branch, so there is no pull request to open' };
+  if (!task.branch) return { ok: true, skipped: 'This task has no branch, so there is no pull request to open. If the project uses pull requests, run the branch command, then this one again' };
   const root = repoOf(opts);
   if (!root) throw new Error('The project is not a git repository. Pass --repo with its folder');
   const current = currentBranch(root);
   if (current !== task.branch) throw new Error(`The repository is on ${current || 'a detached HEAD'}, not the task branch ${task.branch}. Switch back to it first`);
 
   let committed = null;
-  if (changes(root).length) {
+  const uncommitted = changes(root);
+  const secrets = secretFiles(uncommitted);
+  if (secrets.length && !opts['allow-secrets']) {
+    return {
+      ok: false,
+      code: 'secrets',
+      error: `${secrets.length} new file(s) look like they hold passwords or keys, and would be pushed to GitHub with the task. Nothing was committed.`,
+      files: secrets.slice(0, 20),
+    };
+  }
+  if (uncommitted.length) {
     git(root, 'add', '--all');
-    git(root, 'commit', '--quiet', '-m', (typeof opts.message === 'string' && opts.message) || task.title || task.branch);
+    git(root, 'commit', '--quiet', '-m', opts.message || task.title || task.branch);
     committed = git(root, 'rev-parse', '--short', 'HEAD');
   }
   // Checked again here, for tasks branched before the base fell back to the remote's default branch.
-  const base = prBase(root, task.base);
-  const ahead = Number(tryGit(root, 'rev-list', '--count', `${base}..HEAD`) || tryGit(root, 'rev-list', '--count', `origin/${base}..HEAD`) || 0);
-  if (!ahead) return { ok: true, branch: task.branch, skipped: `The branch has no commits beyond ${base}, so there is no pull request` };
-  if (!tryGit(root, 'remote', 'get-url', 'origin')) {
+  if (!hasOrigin(root)) {
     return { ok: true, branch: task.branch, committed, pushed: false, skipped: 'The repository has no "origin" remote, so the branch stays on this computer' };
   }
+  const base = prBase(root, task.base);
+  fetchBranch(root, base);
+  if (!commitsBeyond(root, base).length) return { ok: true, branch: task.branch, skipped: `The branch has no commits beyond ${base}, so there is no pull request` };
   git(root, 'push', '--quiet', '--set-upstream', 'origin', task.branch);
   const problem = ghProblem(root);
   if (problem) return { ok: true, branch: task.branch, committed, pushed: true, skipped: `${problem}. The branch is pushed, but no pull request was opened` };
@@ -513,7 +604,7 @@ function pr(ctx, opts) {
   let prUrl = existingPr(root, task.branch);
   const created = !prUrl;
   if (created) {
-    const summary = (typeof opts.summary === 'string' && opts.summary) || readCell(ws.spreadsheetId, task.module, row, 'Description');
+    const summary = opts.summary || readCell(ws.spreadsheetId, task.module, row, 'Description');
     const prBody = [
       summary,
       '',
@@ -553,12 +644,40 @@ function addProofToPr(prUrl, proofLink) {
 }
 
 function show(ctx) {
-  const { tasks } = readJson(sessionFile(ctx), { tasks: [] });
+  const tasks = currentTasks(ctx.data, ctx.session).map(({ sessionFile, mine, ...task }) => ({ ...task, ...(!mine && { continuedElsewhere: true }) }));
   const { spreadsheetId } = readJson(path.join(ctx.data, 'drive.json'), {});
   return { ok: true, session: ctx.session, tasks, spreadsheetUrl: spreadsheetId ? sheetUrl(spreadsheetId) : null };
 }
 
+// Local proof is a copy of what's in Google Drive. Proof captured after its task was delivered, for
+// example a retake that wasn't uploaded, is kept.
+function cleanup(ctx, opts) {
+  const days = Number(opts.days ?? 30);
+  if (!(days >= 0)) throw new Error('--days needs a number');
+  const proof = path.join(ctx.data, 'proof');
+  const folders = allTasks(ctx.data)
+    .filter((t) => t.status === 'Complete' && t.proofLink && Date.now() - Date.parse(t.updatedAt) > days * 86400000)
+    .map((t) => ({ module: t.module, taskNo: t.taskNo, title: t.title, delivered: Date.parse(t.updatedAt), dir: path.join(proof, t.module, String(t.taskNo)) }))
+    // A module name with .. or a slash in it must never lead outside the proof folder.
+    .filter((t) => path.dirname(path.dirname(t.dir)) === proof && modifiedAt(t.dir) !== null)
+    .map((t) => ({ ...t, files: filesIn(t.dir) }))
+    .filter((t) => t.files.every((s) => s.mtimeMs <= t.delivered));
+  if (opts.delete) for (const { dir } of folders) fs.rmSync(dir, { recursive: true, force: true });
+  const bytes = (files) => files.reduce((sum, s) => sum + s.size, 0);
+  const megabytes = (n) => Math.round(n / 1024 / 102.4) / 10;
+  return {
+    ok: true,
+    deleted: !!opts.delete,
+    olderThanDays: days,
+    totalMegabytes: megabytes(folders.reduce((sum, t) => sum + bytes(t.files), 0)),
+    tasks: folders.map((t) => ({ module: t.module, taskNo: t.taskNo, title: t.title, megabytes: megabytes(bytes(t.files)) })),
+  };
+}
+
 // ---------- helpers ----------
+
+const filesIn = (dir) => fs.readdirSync(dir, { withFileTypes: true })
+  .flatMap((e) => (e.isDirectory() ? filesIn(path.join(dir, e.name)) : [fs.statSync(path.join(dir, e.name))]));
 
 function now() {
   const d = new Date();
@@ -566,45 +685,21 @@ function now() {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-function readJson(file, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return fallback;
-  }
-}
-
-function writeJson(file, value) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(value, null, 2));
-}
-
 function required(opts, ...names) {
-  const missing = names.filter((n) => typeof opts[n] !== 'string' || !opts[n]);
+  const missing = names.filter((n) => !opts[n]);
   if (missing.length) throw new Error(`Missing ${missing.map((n) => `--${n}`).join(', ')}`);
 }
 
-function parseArgs(argv) {
-  const [command, ...rest] = argv;
-  const opts = {};
-  for (let i = 0; i < rest.length; i++) {
-    if (!rest[i].startsWith('--')) throw new Error(`Unexpected argument: ${rest[i]}`);
-    const next = rest[i + 1];
-    if (next === undefined || next.startsWith('--')) opts[rest[i].slice(2)] = true;
-    else opts[rest[i].slice(2)] = rest[++i];
-  }
-  return { command, opts };
-}
-
-const commands = { check, ensure, start, status, branch, pr, done, show };
+const FLAGS = ['allow-dirty', 'include-commits', 'from-base', 'stack', 'allow-secrets', 'replace', 'delete'];
+const commands = { check, ensure, start, status, branch, pr, done, show, cleanup };
 try {
-  const { command, opts } = parseArgs(process.argv.slice(2));
+  const { command, opts } = parseArgs(process.argv.slice(2), FLAGS);
   if (!commands[command]) throw new Error(`Unknown command "${command}". Use one of: ${Object.keys(commands).join(', ')}`);
-  const data = typeof opts.data === 'string' ? opts.data : process.env.CLAUDE_PLUGIN_DATA;
+  const data = opts.data || process.env.CLAUDE_PLUGIN_DATA;
   if (!data) throw new Error('Pass --data with the plugin data folder');
-  const session = typeof opts.session === 'string' ? opts.session : process.env.CLAUDE_CODE_SESSION_ID || '';
+  const session = opts.session ?? (process.env.CLAUDE_CODE_SESSION_ID || '');
   console.log(JSON.stringify(commands[command]({ data, session }, opts), null, 2));
 } catch (error) {
-  console.log(JSON.stringify({ ok: false, ...(error.code === 'auth' && { code: 'auth' }), error: error.message }, null, 2));
+  console.log(JSON.stringify({ ok: false, ...(['auth', 'offline'].includes(error.code) && { code: error.code }), error: error.message }, null, 2));
   process.exitCode = 1;
 }

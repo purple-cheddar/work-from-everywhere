@@ -16,14 +16,17 @@
 // A "shots" spec:
 //   {
 //     "out": "<proof folder>",
-//     "baseUrl": "http://localhost:3000",
+//     "baseUrl": "http://localhost:3000",                        may end in a path the app runs under, such as /app
 //     "login": [ steps ],                                        optional, runs before every capture
-//     "pages": [ { "name": "Cart", "path": "/cart", "steps": [ steps ] } ],
+//     "pages": [ { "name": "Cart", "path": "/cart", "steps": [ steps ], "expectStatus": 404 } ],
 //     "video": { "name": "Apply a coupon", "path": "/cart" | "steps": [ steps ], "mobileSteps": [ steps ] },  optional
 //     "devices": [ "iPhone SE", ... ]                            optional, replaces the defaults
 //   }
 // A step is an object with one key: goto, click, fill [selector, value], press [selector, key] or a
 // key, hover, select [selector, value], check, waitFor, wait (ms), scroll (pixels), tour.
+//
+// A page that answers with an HTTP error (400 or higher) is captured and reported as an error, unless
+// "expectStatus" says the error page is what the task is about.
 //
 // The video is recorded twice, on a desktop and on a phone. A "tour" step scrolls smoothly from the
 // top of the page to the bottom and back, so the whole page is seen; put one on each page the task
@@ -35,6 +38,7 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parseArgs } from './lib/args.mjs';
 
 const PLAYWRIGHT = 'playwright-core@1.62.1';
 const FFMPEG = 'ffmpeg-static@5.3.0';
@@ -120,7 +124,7 @@ function toMp4(ffmpeg, input, output) {
 }
 
 async function shots(ctx, opts) {
-  const spec = typeof opts['spec-json'] === 'string'
+  const spec = opts['spec-json']
     ? JSON.parse(opts['spec-json'])
     : JSON.parse(fs.readFileSync(required(opts, 'spec'), 'utf8'));
   if (!spec.out) throw new Error('The spec needs "out", the proof folder');
@@ -149,10 +153,11 @@ async function shots(ctx, opts) {
             for (const p of spec.pages) {
               const file = path.join(dir, `${safe(p.name)} - ${String(d.index + 1).padStart(2, '0')} ${d.name}.png`);
               try {
-                await run(page, [{ goto: p.path ?? p.url }, ...(p.steps || [])], spec.baseUrl);
+                const failed = await run(page, [{ goto: p.path ?? p.url }, ...(p.steps || [])], spec.baseUrl, p.expectStatus);
                 await settle(page);
                 await page.screenshot({ path: file, fullPage: p.fullPage !== false });
                 result.screenshots.push(path.relative(out, file));
+                result.errors.push(...failed.map((f) => `${p.name} on ${d.name}: ${f}`));
               } catch (e) {
                 result.errors.push(`${p.name} on ${d.name}: ${firstLine(e)}`);
               }
@@ -185,7 +190,8 @@ async function shots(ctx, opts) {
         const page = await context.newPage();
         try {
           await run(page, spec.login, spec.baseUrl);
-          await run(page, steps, spec.baseUrl);
+          const failed = await run(page, steps, spec.baseUrl, spec.video.expectStatus);
+          result.errors.push(...failed.map((f) => `${v.name} video: ${f}`));
           await page.waitForTimeout(1000);
         } catch (e) {
           result.errors.push(`${v.name} video: ${firstLine(e)}`);
@@ -228,7 +234,7 @@ async function text(ctx, opts) {
     const half = MAX_LOG_LINES / 2;
     lines = [...lines.slice(0, half), `… ${lines.length - MAX_LOG_LINES} lines omitted …`, ...lines.slice(-half)];
   }
-  const title = typeof opts.title === 'string' ? opts.title : path.basename(input);
+  const title = opts.title || path.basename(input);
   const html = `<!doctype html><meta charset="utf-8"><style>
     body { margin: 0; background: #1e1e1e; color: #d4d4d4; font: 13px/1.5 Consolas, "Cascadia Mono", Menlo, monospace; }
     header { background: #2d2d2d; color: #fff; padding: 10px 16px; font: 600 14px system-ui, sans-serif; border-bottom: 1px solid #444; }
@@ -260,12 +266,30 @@ function device(pw, d, index) {
   return { index, name: d.name, engine: d.engine || 'chromium', options };
 }
 
-async function run(page, steps = [], baseUrl) {
+// Where a goto step leads. The app can run under a path, so with the baseUrl http://localhost:3000/app
+// both /cart and /app/cart lead to /app/cart.
+function address(target, baseUrl) {
+  if (!baseUrl || /^[a-z][a-z\d+.-]*:/i.test(target)) return target;
+  const base = new URL(baseUrl);
+  // A file at the end, such as /index.html, is a page rather than the app's path.
+  const under = base.pathname.replace(/\/[^/]*\.[^/]*$/, '').replace(/\/+$/, '');
+  const inside = target === under || ['/', '?', '#'].some((c) => target.startsWith(under + c));
+  return new URL(target.startsWith('/') && !inside ? under + target : target, `${base.origin}${under}/`).href;
+}
+
+// Runs the steps, and returns a line for each page that answered with an HTTP error.
+async function run(page, steps = [], baseUrl, expectStatus) {
+  const failed = [];
   for (const step of steps) {
     const [action, value] = Object.entries(step)[0] || [];
     const [a, b] = Array.isArray(value) ? value : [value];
     switch (action) {
-      case 'goto': await page.goto(baseUrl ? new URL(a, baseUrl).href : a, { waitUntil: 'load' }); break;
+      case 'goto': {
+        const url = address(a, baseUrl);
+        const status = (await page.goto(url, { waitUntil: 'load' }))?.status();
+        if (status >= 400 && status !== expectStatus) failed.push(`${url} answered with HTTP ${status}`);
+        break;
+      }
       case 'click': await page.click(a); break;
       case 'fill': await page.fill(a, expand(b)); break;
       case 'press': await (b === undefined ? page.keyboard.press(a) : page.press(a, b)); break;
@@ -279,6 +303,7 @@ async function run(page, steps = [], baseUrl) {
       default: throw new Error(`Unknown step ${JSON.stringify(step)}`);
     }
   }
+  return failed;
 }
 
 // Scrolls smoothly to the bottom of the page and back to the top, pausing at each end. A page that
@@ -328,27 +353,15 @@ const firstLine = (e) => String(e?.message || e).split('\n')[0];
 const escapeHtml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 function required(opts, name) {
-  if (typeof opts[name] !== 'string' || !opts[name]) throw new Error(`Missing --${name}`);
+  if (!opts[name]) throw new Error(`Missing --${name}`);
   return opts[name];
-}
-
-function parseArgs(argv) {
-  const [command, ...rest] = argv;
-  const opts = {};
-  for (let i = 0; i < rest.length; i++) {
-    if (!rest[i].startsWith('--')) throw new Error(`Unexpected argument: ${rest[i]}`);
-    const next = rest[i + 1];
-    if (next === undefined || next.startsWith('--')) opts[rest[i].slice(2)] = true;
-    else opts[rest[i].slice(2)] = rest[++i];
-  }
-  return { command, opts };
 }
 
 const commands = { check, install, shots, text };
 try {
-  const { command, opts } = parseArgs(process.argv.slice(2));
+  const { command, opts } = parseArgs(process.argv.slice(2), ['browsers', 'mp4']);
   if (!commands[command]) throw new Error(`Unknown command "${command}". Use one of: ${Object.keys(commands).join(', ')}`);
-  const data = typeof opts.data === 'string' ? opts.data : process.env.CLAUDE_PLUGIN_DATA;
+  const data = opts.data || process.env.CLAUDE_PLUGIN_DATA;
   if (!data) throw new Error('Pass --data with the plugin data folder');
   const result = await commands[command]({ data }, opts);
   console.log(JSON.stringify(result, null, 2));

@@ -54,13 +54,14 @@ Run capture commands with the Bash tool, each on its own and with the quoting sh
    }
    ```
 
-   - `pages`: each page the task changed. `path` is relative to `baseUrl`, and the optional `steps` run before the screenshot.
+   - `pages`: each page the task changed. `path` is relative to `baseUrl`, including the path the app runs under when `baseUrl` has one (`http://localhost:3000/app`), and the optional `steps` run before the screenshot.
    - `video`: recorded twice, at desktop size (1280×720) and on a phone (Pixel 7), as `Video/<name> - Desktop.mp4` and `Video/<name> - Mobile.mp4`, which play on iPhones and Android phones. Without the MP4 encoder they stay WebM, and the output has a `warnings` entry: run the `task-setup` skill to install it. Record only the page or pages the task is about, not every page in `pages`. On each of them, add a `{ "tour": true }` step, which scrolls smoothly to the bottom of the page and back up so the whole page is seen, not just the top; tour again after a click changes that page. Pages the video only passes through on the way, such as the home page, get no tour. Add short `wait`s so a viewer can follow along. When the video only needs to show one page, `"path": "/cart"` in place of `steps` goes there and tours it. When the phone needs different steps, such as opening a menu first, give them as `mobileSteps`.
    - `login`: copy it from the project config when it has one. It runs before every capture.
    - Each step is an object with one key: `goto`, `click`, `fill` [selector, value], `press` [selector, key] or just a key, `hover`, `select` [selector, value], `check`, `waitFor`, `wait` (milliseconds), `scroll` (pixels) or `tour`. Selectors are Playwright selectors: CSS, `text=…` or `role=…`.
    - Default devices: iPhone SE (3rd gen), iPhone 15 Pro and Pixel 7 (phones); iPad Mini and iPad Pro 11 (tablets); Laptop 1366×768 and Desktop 1920×1080. Apple devices render in WebKit, the rest in Chromium. A `devices` list in the spec replaces them.
    - Inside the single-quoted spec, avoid single quotes, or write each one as `'\''`.
-3. Open the smallest phone and the desktop screenshot of each page with the Read tool. If one shows an error, a blank page or a login screen instead of the change, fix the cause and capture again.
+3. Check `errors` in the output. A page that answered with an HTTP error (400 or higher) is listed there, with its screenshot still saved: fix the cause and capture again. When the error page itself is what the task changed, such as a custom 404 page, add `"expectStatus": 404` to that page.
+4. Open the smallest phone and the desktop screenshot of each page with the Read tool. If one shows an error, a blank page or a login screen instead of the change, fix the cause and capture again.
 
 ## Tasks without a UI
 
